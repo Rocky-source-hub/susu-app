@@ -1,0 +1,121 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Susu Collect (test)</title>
+<link rel="manifest" href="manifest.json"><meta name="theme-color" content="#14533c"><link rel="apple-touch-icon" href="icon-192.png">
+<style>
+body{margin:0;font:16px/1.5 system-ui,sans-serif;background:#f3f6f1;color:#17261f}
+header{background:#14533c;color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:6px solid #e0a526}
+main{max-width:720px;margin:auto;padding:16px}
+h2{font-family:Georgia,serif;margin:20px 0 8px}
+input,select,button{font:inherit;padding:11px;border-radius:6px;border:1px solid #8aa194;box-sizing:border-box}
+input,select{width:100%;margin:4px 0;background:#fff;color:#17261f}
+button{background:#14533c;color:#fff;border:0;cursor:pointer;margin:4px 4px 4px 0}
+button.alt{background:#e0a526;color:#17261f}
+.row{display:flex;justify-content:space-between;gap:8px;align-items:center;border-bottom:1px dashed #8aa194;padding:8px 0;flex-wrap:wrap}
+.card{background:#fff;border:2px solid #14533c;border-radius:8px;padding:12px;margin:12px 0}
+.bad{color:#a12618;font-weight:600}
+</style></head><body>
+<header><strong>Susu Collect (test)</strong><span id="net"></span></header><main id="app"></main>
+<script src="config.js"></script>
+<script>
+const KEY='susu2';
+let S;try{S=JSON.parse(localStorage.getItem(KEY))}catch(e){}
+S=S||{auth:null,me:null,cust:[],tx:[],staff:[],cash:[],audit:[]};
+let pick=null,q='',busy=false,note='',cv=null;
+const $=i=>document.getElementById(i),app=$('app');
+const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const ghs=p=>'GHS '+(p/100).toFixed(2),day=t=>new Date(t).toISOString().slice(0,10);
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,9);
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){alert('Could not save on this device')}};
+const cust=i=>S.cust.find(c=>c.id===i)||{name:'Unknown',phone:''};
+const bal=i=>S.tx.filter(t=>t.customer_id===i&&t.status!=='reversed').reduce((a,t)=>a+t.pesewas,0);
+const btn=(l,f,c='')=>`<button class="${c}" onclick="${f}">${l}</button>`;
+const waiting=()=>S.tx.filter(t=>t.pending).length+S.cust.filter(c=>c.pending).length;
+
+async function call(path,body,token,prefer){
+ const h={apikey:SUPABASE_KEY,'Content-Type':'application/json'};
+ if(token)h.Authorization='Bearer '+token;if(prefer)h.Prefer=prefer;
+ const r=await fetch(SUPABASE_URL.replace(/\/$/,'')+path,{method:body?'POST':'GET',headers:h,body:body&&JSON.stringify(body)});
+ const text=await r.text(),d=text?JSON.parse(text):null;
+ if(!r.ok){const e=new Error(d&&(d.message||d.msg||d.error_description)||r.status);e.status=r.status;throw e}
+ return d}
+const setAuth=d=>S.auth={access:d.access_token,refresh:d.refresh_token,exp:Date.now()+d.expires_in*1000,id:d.user.id};
+async function api(path,body,prefer){
+ if(Date.now()>S.auth.exp-60000){
+  try{setAuth(await call('/auth/v1/token?grant_type=refresh_token',{refresh_token:S.auth.refresh}));save()}
+  catch(e){if(e.status===400||e.status===401){S.me=null;save()}throw e}}
+ return call(path,body,S.auth.access,prefer)}
+
+async function sync(){
+ if(busy||!S.me||!navigator.onLine)return render();
+ busy=true;note='Syncing…';render();
+ try{
+  for(const c of S.cust.filter(c=>c.pending)){
+   const id=await api('/rest/v1/rpc/add_customer',{p_id:c.id,p_name:c.name,p_phone:c.phone,p_pin:c.pin});
+   S.tx.forEach(t=>{if(t.customer_id===c.id)t.customer_id=id});if(pick===c.id)pick=id;
+   c.id=id;delete c.pin;delete c.pending;save()}
+  for(const t of S.tx.filter(t=>t.pending)){
+   const {pending,agent,...row}=t;
+   await api('/rest/v1/tx?on_conflict=id',row,'resolution=ignore-duplicates,return=minimal');
+   delete t.pending;save()}
+  const [cu,tx,st,ca,au]=await Promise.all(['customers?select=id,name,phone','tx?select=*&order=at.desc','staff?select=*','cash?select=*','audit?select=*&order=n.desc&limit=30'].map(p=>api('/rest/v1/'+p)));
+  const keep=(mine,theirs)=>[...theirs,...mine.filter(x=>x.pending&&!theirs.some(y=>y.id===x.id))];
+  S.cust=keep(S.cust,cu);S.tx=keep(S.tx,tx);S.staff=st;S.cash=ca;S.audit=au;note='Last synced '+new Date().toLocaleTimeString();save()
+ }catch(e){note='Not synced: '+e.message}
+ busy=false;render()}
+
+async function login(){const email=$('em').value.trim(),password=$('pw').value;
+ try{const d=await call('/auth/v1/token?grant_type=password',{email,password});
+  if(waiting()&&S.auth&&S.auth.id!==d.user.id)return alert('Another agent has unsent records on this device. That agent must sign in and sync first.');
+  setAuth(d);const [me]=await call('/rest/v1/staff?select=*&id=eq.'+d.user.id,null,d.access_token);
+  if(!me)return alert('This account is not in the staff list');
+  S.me=me;save();sync()}catch(e){alert('Could not sign in: '+e.message)}}
+function out(){if(waiting())return alert('Sync your pending records before signing out');S={auth:null,me:null,cust:[],tx:[],staff:[],cash:[],audit:[]};pick=null;q='';save();render()}
+async function customer(report,why){
+ if(!report)cv={phone:$('ph').value.trim(),pin:$('pin').value};
+ try{const d=await call('/rest/v1/rpc/customer_view',{p_phone:cv.phone,p_pin:cv.pin,p_report:report||null,p_why:why||null});
+  if(!d){cv=null;return alert('Wrong details, or locked for 15 minutes after 5 wrong tries')}
+  cv.data=d;render()}catch(e){alert('Internet is needed to check your balance. '+e.message)}}
+function custReport(id){const why=prompt('What is wrong with this record?');if(why)customer(id,why)}
+
+function addCust(){const name=$('nn').value.trim(),phone=$('np').value.trim(),pin=$('ni').value;
+ if(!name||!/^0\d{9}$/.test(phone)||!/^\d{4}$/.test(pin))return alert('Enter a name, a 10-digit phone number and a 4-digit PIN');
+ if(S.cust.some(c=>c.phone===phone))return alert('That phone number is already registered');
+ const id=uid();S.cust.push({id,name,phone,pin,pending:true});pick=id;save();sync()}
+function collect(){const p=Math.round(parseFloat($('amt').value)*100);
+ if(!(p>0))return alert('Enter an amount above zero');
+ if(!confirm('Record '+ghs(p)+' from '+cust(pick).name+'?'))return;
+ S.tx.unshift({id:uid(),customer_id:pick,agent_id:S.me.id,agent:S.me.name,pesewas:p,at:new Date().toISOString(),status:'ok',pending:true});save();sync()}
+function sms(id){const t=S.tx.find(t=>t.id===id),c=cust(t.customer_id);
+ location.href='sms:'+c.phone+'?body='+encodeURIComponent(`Susu receipt ${t.id}: ${ghs(t.pesewas)} on ${day(t.at)}, agent ${t.agent}. Balance ${ghs(bal(c.id))}.`)}
+async function online(path,body,prefer){try{await api(path,body,prefer);sync()}catch(e){alert('This needs internet. '+e.message)}}
+function report(id){const why=prompt('What is wrong with this record?');if(why)online('/rest/v1/rpc/report_tx',{p_id:id,p_why:why})}
+function decide(id,yes){online('/rest/v1/rpc/decide_tx',{p_id:id,p_reverse:yes})}
+function cash(a){const v=parseFloat($('cash-'+a).value);if(!(v>=0))return alert('Enter the cash received');
+ online('/rest/v1/cash?on_conflict=day,agent_id',{day:day(Date.now()),agent_id:a,pesewas:Math.round(v*100)},'resolution=merge-duplicates,return=minimal')}
+
+function row(t){const staff=!cv;return `<div class="row"><span>${esc(staff?cust(t.customer_id).name:t.agent)}<br><small>${new Date(t.at).toLocaleString()} · ${esc(t.agent)} · ${t.status} · ${t.pending?'<b class="bad">pending</b>':'synced'}</small></span><b>${ghs(t.pesewas)}</b><span>${staff&&S.me.role==='agent'?btn('SMS receipt',`sms('${esc(t.id)}')`,'alt'):''}${t.status==='ok'&&!t.pending&&!(staff&&S.me.role!=='agent')?btn('Report error',`${staff?'report':'custReport'}('${esc(t.id)}')`):''}</span></div>`}
+const list=a=>a.map(row).join('')||'<p>No collections yet.</p>';
+function find(){q=$('find').value;const l=q.toLowerCase();$('res').innerHTML=S.cust.filter(c=>(c.name+c.phone).toLowerCase().includes(l)).map(c=>`<div class="row"><span>${esc(c.name)}<br><small>${esc(c.phone)}</small></span>${btn('Select',`pick='${esc(c.id)}';render()`)}</div>`).join('')||'<p>No match.</p>'}
+function csv(){const c=v=>'"'+String(v).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([[['Receipt','Date','Customer','Agent','GHS','Status'],...S.tx.map(t=>[t.id,day(t.at),cust(t.customer_id).name,t.agent,(t.pesewas/100).toFixed(2),t.status])].map(r=>r.map(c).join(',')).join('\n')],{type:'text/csv'}));a.download='susu-report.csv';a.click()}
+
+function render(){$('net').textContent=navigator.onLine?'Online':'Offline';
+ if(cv&&cv.data){app.innerHTML=`${btn('Sign out','cv=null;render()')}<div class="card">${esc(cv.data.name)}, your balance<h2>${ghs(cv.data.tx.filter(t=>t.status!=='reversed').reduce((a,t)=>a+t.pesewas,0))}</h2></div>`+list(cv.data.tx);return}
+ if(!S.me){app.innerHTML=`<h2>Staff sign in</h2><input id="em" type="email" placeholder="Email"><input id="pw" type="password" placeholder="Password">${btn('Sign in','login()')}<h2>Customer</h2><input id="ph" inputmode="tel" placeholder="Phone number"><input id="pin" type="password" inputmode="numeric" placeholder="4-digit PIN">${btn('Check balance','customer()','alt')}`;return}
+ if(document.activeElement&&['amt','nn','np','ni'].includes(document.activeElement.id))return;
+ let h=`<div class="row"><span><b>${esc(S.me.name)}</b> (${S.me.role})<br><small>${waiting()} pending. ${esc(note)}</small></span><span>${btn('Sync now','sync()','alt')}${btn('Sign out','out()')}</span></div>`;
+ if(S.me.role==='agent'){const mine=S.tx.filter(t=>t.agent_id===S.me.id);
+  h+=`<div class="card">Today's total<h2>${ghs(mine.filter(t=>day(t.at)===day(Date.now())&&t.status!=='reversed').reduce((a,t)=>a+t.pesewas,0))}</h2></div>`;
+  h+=pick?`<div class="card"><b>${esc(cust(pick).name)}</b><br>Balance ${ghs(bal(pick))}<input id="amt" type="number" min="0" step="0.01" placeholder="Amount in GHS">${btn('Record collection','collect()')}${btn('Change customer','pick=null;render()','alt')}</div>`
+  :`<input id="find" placeholder="Search customer" value="${esc(q)}" oninput="find()"><div id="res"></div><details><summary>Register a customer</summary><input id="nn" placeholder="Full name"><input id="np" inputmode="tel" placeholder="Phone number"><input id="ni" type="password" placeholder="Customer's 4-digit PIN">${btn('Register','addCust()')}</details>`;
+  h+='<h2>My collections</h2>'+list(mine)}
+ else{h+='<h2>Today by agent</h2>';
+  S.staff.filter(s=>s.role==='agent').forEach(a=>{const d=day(Date.now()),sum=S.tx.filter(t=>t.agent_id===a.id&&day(t.at)===d&&t.status!=='reversed').reduce((x,t)=>x+t.pesewas,0),got=S.cash.find(c=>c.day===d&&c.agent_id===a.id),gap=got&&got.pesewas-sum;
+   h+=`<div class="card"><b>${esc(a.name)}</b>: ${ghs(sum)}<br>${!got?'Cash not yet received':gap?`<span class="bad">${gap<0?'Short':'Over'} by ${ghs(Math.abs(gap))}</span>`:'Balanced'}<input id="cash-${a.id}" type="number" min="0" step="0.01" placeholder="Cash received in GHS">${btn('Save cash',`cash('${a.id}')`)}</div>`});
+  h+='<h2>Reported errors</h2>'+S.tx.filter(t=>t.status==='reported').map(t=>row(t)+`<p>${esc(t.why||'')}<br>${btn('Reverse',`decide('${esc(t.id)}',true)`)}${btn('Keep',`decide('${esc(t.id)}',false)`,'alt')}</p>`).join('');
+  h+='<h2>All collections</h2>'+list(S.tx)+btn('Export CSV','csv()')+'<h2>Audit trail</h2>'+S.audit.map(l=>`<div><small>${new Date(l.at).toLocaleString()} ${esc(l.what)}</small></div>`).join('')}
+ app.innerHTML=h;if($('find'))find()}
+addEventListener('online',sync);addEventListener('offline',render);
+setInterval(()=>{const e=document.activeElement;if(!e||e.tagName!=='INPUT')sync()},30000);
+if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js');
+render();sync();
+</script></body></html>
